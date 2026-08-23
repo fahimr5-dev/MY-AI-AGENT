@@ -6,8 +6,18 @@
 #  ------------
 #  A single-file personal assistant you talk to in your terminal. It remembers
 #  you between sessions, keeps your to-do list, notes and reminders, tells you
-#  the time in Dubai, and does quick maths. It decides on its own when to use
-#  those tools -- you just talk to it normally.
+#  the time in Dubai, does quick maths, searches the web, and acts as your IT
+#  manager -- checking your laptop's health and its security settings, and
+#  running a few safe tidy-up jobs. It decides on its own when to use those
+#  tools; you just talk to it normally.
+#
+#  A HONEST NOTE ON THE SECURITY SIDE
+#  ----------------------------------
+#  No program can make a laptop "unhackable", and this one does not claim to.
+#  What it does is CHECK the handful of settings that genuinely keep intruders
+#  out -- firewall, disk encryption, open network ports, remote login, pending
+#  updates -- and tell you in plain English which ones are weak. Acting on that
+#  advice is what protects you. It is a checkup, not a shield.
 #
 #
 #  SETUP -- FOLLOW THESE FIVE STEPS ONCE
@@ -23,10 +33,14 @@
 #               python --version         (Windows)
 #           You should see something like "Python 3.12.1".
 #
-#  STEP 2.  Install the one library this program needs.
+#  STEP 2.  Install the libraries this program needs.
 #           In the same terminal, type:
-#               pip3 install openai       (Mac / Linux)
-#               pip install openai        (Windows)
+#               pip3 install openai ddgs psutil       (Mac / Linux)
+#               pip install openai ddgs psutil        (Windows)
+#
+#           Only "openai" is essential. "ddgs" adds web search and "psutil"
+#           adds the battery/memory/open-ports checks -- without them the
+#           program still runs and simply says those parts are unavailable.
 #
 #           Yes -- "openai", even though we are using DeepSeek. That is not a
 #           mistake. DeepSeek deliberately made their service speak the same
@@ -138,6 +152,9 @@ import json           # used to read and write the .json files
 import math           # square roots and similar
 import operator       # the actual + - * / operations for the calculator
 import os             # used to look for the API key in the environment
+import platform       # tells us if you're on Mac, Windows or Linux
+import shutil         # measures free disk space, deletes folders
+import subprocess     # runs the small fixed set of system commands
 import sys            # used to exit cleanly
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -158,6 +175,20 @@ except ImportError:
     print("   library their own documentation tells you to install.)")
     print()
     sys.exit(1)
+
+
+# Two OPTIONAL extras. The assistant runs fine without them -- the matching
+# tool just explains what to install instead of failing. Both are installed by
+# the pip command in STEP 2 at the top of this file.
+try:
+    from ddgs import DDGS          # lets the assistant search the web
+except ImportError:
+    DDGS = None
+
+try:
+    import psutil                  # reads battery, memory and CPU details
+except ImportError:
+    psutil = None
 
 
 # Work out which service we're pointing at, based on the PROVIDER setting above.
@@ -549,6 +580,571 @@ def tool_manage_memory(action, key=None, value=None):
     return f"Error: unknown action '{action}'. Use 'remember', 'forget' or 'list'."
 
 
+# --- TOOL G: web search ------------------------------------------------------
+# Uses DuckDuckGo, which needs no account and no API key.
+
+def tool_web_search(query, max_results=5):
+    """Search the web and return the top results as text."""
+    if DDGS is None:
+        return ("Error: web search isn't available because the 'ddgs' library "
+                "isn't installed. Tell the user to run:  pip install ddgs")
+    if not query or not str(query).strip():
+        return "Error: no search terms were given."
+
+    # Keep the result count sensible whatever the assistant asks for.
+    try:
+        count = max(1, min(int(max_results), 10))
+    except (TypeError, ValueError):
+        count = 5
+
+    try:
+        results = DDGS().text(str(query).strip(), max_results=count)
+    except Exception as e:
+        # Search is a scraper, so it can rate-limit or change without warning.
+        return (f"Error: the web search failed ({e}). It may be temporarily "
+                "rate-limited -- wait a moment, or answer from what you know "
+                "and say the search didn't work.")
+
+    if not results:
+        return f"No results found for '{query}'."
+
+    lines = [f"Top {len(results)} results for '{query}':", ""]
+    for i, r in enumerate(results, start=1):
+        lines.append(f"{i}. {r.get('title', 'Untitled')}")
+        lines.append(f"   {r.get('body', '').strip()}")
+        lines.append(f"   Source: {r.get('href', 'no link')}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# --- TOOL H: laptop health check (READ-ONLY) ---------------------------------
+# Everything here only LOOKS at your machine. Nothing in this tool changes,
+# deletes or installs anything.
+
+def _format_size(num_bytes):
+    """Turn a raw byte count into something readable, e.g. '4.2 GB'."""
+    step = 1024.0
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(num_bytes) < step:
+            return f"{num_bytes:.1f} {unit}"
+        num_bytes /= step
+    return f"{num_bytes:.1f} PB"
+
+
+def _check_disk():
+    root = os.path.abspath(os.sep)
+    total, used, free = shutil.disk_usage(root)
+    percent_used = (used / total * 100) if total else 0
+    verdict = "healthy"
+    if percent_used > 95:
+        verdict = "CRITICAL - almost completely full"
+    elif percent_used > 85:
+        verdict = "getting tight"
+    return (f"Disk ({root}): {_format_size(free)} free of {_format_size(total)} "
+            f"-- {percent_used:.0f}% used, {verdict}")
+
+
+def _check_system():
+    bits = [
+        f"System: {platform.system()} {platform.release()}",
+        f"Machine: {platform.machine()}",
+        f"Python: {platform.python_version()}",
+    ]
+    if psutil is not None:
+        try:
+            up = now_dubai() - datetime.fromtimestamp(psutil.boot_time(), DUBAI_TZ)
+            days, seconds = up.days, up.seconds
+            bits.append(f"Uptime: {days}d {seconds // 3600}h {(seconds % 3600) // 60}m")
+        except Exception:
+            pass
+    return "\n".join(bits)
+
+
+def _check_memory():
+    if psutil is None:
+        return "Memory: unavailable (the 'psutil' library isn't installed)"
+    mem = psutil.virtual_memory()
+    verdict = "healthy" if mem.percent < 85 else "under pressure"
+    cpu = psutil.cpu_percent(interval=0.4)
+    return (f"Memory: {_format_size(mem.available)} free of "
+            f"{_format_size(mem.total)} -- {mem.percent:.0f}% used, {verdict}\n"
+            f"CPU: {cpu:.0f}% busy across {psutil.cpu_count()} cores")
+
+
+def _check_battery():
+    if psutil is None:
+        return "Battery: unavailable (the 'psutil' library isn't installed)"
+    try:
+        battery = psutil.sensors_battery()
+    except Exception:
+        battery = None
+    if battery is None:
+        return "Battery: none detected (likely a desktop machine)"
+    state = "charging" if battery.power_plugged else "on battery"
+    line = f"Battery: {battery.percent:.0f}%, {state}"
+    if not battery.power_plugged and battery.secsleft and battery.secsleft > 0:
+        line += f" -- roughly {battery.secsleft // 3600}h {(battery.secsleft % 3600) // 60}m left"
+    return line
+
+
+def _check_network():
+    """Confirm we can actually reach the internet, without downloading anything."""
+    import socket
+    try:
+        with socket.create_connection(("1.1.1.1", 53), timeout=3):
+            return "Network: online"
+    except OSError:
+        return "Network: OFFLINE -- no internet connection detected"
+
+
+def _check_large_files():
+    """Find the biggest files in the user's home folder, so space can be freed."""
+    home = Path.home()
+    big = []
+    scanned = 0
+    started = now_dubai()
+
+    def walk(folder, depth=0):
+        nonlocal scanned
+        # Stop if this is taking too long or has gone too deep -- a health
+        # check should never freeze the assistant.
+        if depth > 4 or scanned > 60000:
+            return
+        if (now_dubai() - started).total_seconds() > 12:
+            return
+        try:
+            for entry in os.scandir(folder):
+                scanned += 1
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        size = entry.stat(follow_symlinks=False).st_size
+                        if size > 100 * 1024 * 1024:     # bigger than 100 MB
+                            big.append((size, entry.path))
+                    elif entry.is_dir(follow_symlinks=False):
+                        if entry.name.startswith((".", "$")) or entry.name == "node_modules":
+                            continue
+                        walk(entry.path, depth + 1)
+                except (OSError, PermissionError):
+                    continue
+        except (OSError, PermissionError):
+            return
+
+    walk(home)
+    if not big:
+        return "Large files: nothing over 100 MB found in your home folder."
+    big.sort(reverse=True)
+    lines = ["Largest files in your home folder:"]
+    for size, path in big[:10]:
+        lines.append(f"  {_format_size(size):>10}  {path}")
+    return "\n".join(lines)
+
+
+def tool_laptop_health(check="summary"):
+    """Report on the laptop's condition. Reads only -- never changes anything."""
+    checks = {
+        "disk": _check_disk,
+        "memory": _check_memory,
+        "battery": _check_battery,
+        "system": _check_system,
+        "network": _check_network,
+        "large_files": _check_large_files,
+    }
+
+    if check == "summary":
+        parts = []
+        for name in ("system", "disk", "memory", "battery", "network"):
+            try:
+                parts.append(checks[name]())
+            except Exception as e:
+                parts.append(f"{name}: couldn't be read ({e})")
+        return "LAPTOP HEALTH\n" + "\n".join(parts)
+
+    if check in checks:
+        try:
+            return checks[check]()
+        except Exception as e:
+            return f"Error: couldn't run the '{check}' check ({e})."
+
+    return (f"Error: unknown check '{check}'. Choose from: summary, disk, "
+            "memory, battery, system, network, large_files.")
+
+
+# --- TOOL I: safe maintenance actions ----------------------------------------
+# IMPORTANT SAFETY NOTE, in plain English:
+# The assistant can only pick an action NAME from the fixed list below. It can
+# never invent or supply a command of its own, so it cannot be talked into
+# running something harmful. Every action that changes anything also stops and
+# asks you to type "yes" first.
+
+def _confirm(prompt_text):
+    """Stop and ask the human before changing anything. Anything but 'yes' = no."""
+    print()
+    print(f"  {prompt_text}")
+    try:
+        answer = input("  Type 'yes' to go ahead, anything else to cancel: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer == "yes"
+
+
+def _fix_list_startup():
+    """Read-only: show which programs launch automatically at login."""
+    system = platform.system()
+    folders = []
+    if system == "Darwin":
+        folders = [Path.home() / "Library/LaunchAgents", Path("/Library/LaunchAgents")]
+    elif system == "Linux":
+        folders = [Path.home() / ".config/autostart", Path("/etc/xdg/autostart")]
+    elif system == "Windows":
+        folders = [Path(os.environ.get("APPDATA", "")) /
+                   "Microsoft/Windows/Start Menu/Programs/Startup"]
+
+    lines = []
+    for folder in folders:
+        try:
+            if folder.exists():
+                entries = sorted(p.name for p in folder.iterdir() if not p.name.startswith("."))
+                lines.append(f"{folder}:")
+                lines.extend(f"  - {name}" for name in entries) if entries else lines.append("  (none)")
+        except (OSError, PermissionError):
+            lines.append(f"{folder}: couldn't be read (permission denied)")
+
+    if not lines:
+        return "Startup items: nothing readable found on this system."
+    return "Programs that start automatically at login:\n" + "\n".join(lines)
+
+
+def _fix_clear_temp():
+    """Delete temporary files older than a week. Asks first."""
+    import tempfile
+    temp_dir = Path(tempfile.gettempdir())
+    cutoff = now_dubai().timestamp() - (7 * 24 * 60 * 60)
+
+    victims, total = [], 0
+    try:
+        for entry in os.scandir(temp_dir):
+            try:
+                if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
+                    victims.append(entry.path)
+                    total += entry.stat().st_size
+            except (OSError, PermissionError):
+                continue
+    except (OSError, PermissionError):
+        return f"Error: couldn't read the temporary folder at {temp_dir}."
+
+    if not victims:
+        return f"Nothing to clear -- no temporary files older than 7 days in {temp_dir}."
+
+    if not _confirm(f"This will delete {len(victims)} temporary file(s) "
+                    f"({_format_size(total)}) from {temp_dir}, all older than a week."):
+        return "Cancelled by the user -- nothing was deleted."
+
+    deleted, freed, failed = 0, 0, 0
+    for path in victims:
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+            deleted += 1
+            freed += size
+        except (OSError, PermissionError):
+            failed += 1
+
+    result = f"Deleted {deleted} temporary file(s), freeing {_format_size(freed)}."
+    if failed:
+        result += f" {failed} file(s) were in use and left alone."
+    return result
+
+
+def _fix_empty_trash():
+    """Empty the desktop trash / recycle bin. Asks first."""
+    system = platform.system()
+
+    if system == "Windows":
+        if not _confirm("This will permanently empty your Recycle Bin."):
+            return "Cancelled by the user -- the Recycle Bin was left alone."
+        try:
+            subprocess.run(["powershell", "-NoProfile", "-Command", "Clear-RecycleBin -Force"],
+                           capture_output=True, timeout=60, check=False)
+            return "Recycle Bin emptied."
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"Error: couldn't empty the Recycle Bin ({e})."
+
+    trash = (Path.home() / ".Trash" if system == "Darwin"
+             else Path.home() / ".local/share/Trash/files")
+    if not trash.exists():
+        return f"No trash folder found at {trash} -- nothing to empty."
+
+    items = list(trash.iterdir())
+    if not items:
+        return "The trash is already empty."
+
+    if not _confirm(f"This will permanently delete {len(items)} item(s) from {trash}."):
+        return "Cancelled by the user -- the trash was left alone."
+
+    removed, failed = 0, 0
+    for item in items:
+        try:
+            shutil.rmtree(item) if item.is_dir() else item.unlink()
+            removed += 1
+        except (OSError, PermissionError):
+            failed += 1
+    result = f"Emptied {removed} item(s) from the trash."
+    if failed:
+        result += f" {failed} item(s) couldn't be removed."
+    return result
+
+
+def _fix_flush_dns():
+    """Clear the DNS cache -- the usual fix for 'this site won't load'."""
+    system = platform.system()
+    commands = {
+        "Darwin": [["dscacheutil", "-flushcache"]],
+        "Linux": [["resolvectl", "flush-caches"]],
+        "Windows": [["ipconfig", "/flushdns"]],
+    }
+    if system not in commands:
+        return f"Error: I don't know how to flush the DNS cache on {system}."
+
+    if not _confirm("This will clear your DNS cache. Harmless -- it just makes "
+                    "your laptop look website addresses up fresh."):
+        return "Cancelled by the user."
+
+    for command in commands[system]:
+        try:
+            done = subprocess.run(command, capture_output=True, timeout=30, check=False)
+            if done.returncode == 0:
+                return "DNS cache flushed. Try loading the page again."
+            detail = (done.stderr or b"").decode(errors="replace").strip()
+            return (f"The DNS flush was refused: {detail or 'permission denied'}. "
+                    "On Mac and Linux this usually needs an administrator, so it "
+                    "may need running manually with sudo.")
+        except FileNotFoundError:
+            return f"Error: the '{command[0]}' command isn't available on this machine."
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"Error: the DNS flush failed ({e})."
+
+
+def _fix_enable_firewall():
+    """Switch the firewall on. Needs administrator rights on most systems."""
+    system = platform.system()
+    commands = {
+        "Darwin": ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setglobalstate", "on"],
+        "Linux": ["ufw", "enable"],
+        "Windows": ["netsh", "advfirewall", "set", "allprofiles", "state", "on"],
+    }
+    if system not in commands:
+        return f"Error: I don't know how to enable the firewall on {system}."
+
+    if not _confirm("This will switch your firewall ON. Recommended -- it blocks "
+                    "incoming connections you didn't ask for."):
+        return "Cancelled by the user -- the firewall was left as it was."
+
+    out, code = _run(commands[system], timeout=30)
+    if code == 0:
+        return "Firewall enabled. Re-run the security check to confirm."
+    return ("The firewall couldn't be switched on -- this normally needs "
+            "administrator rights. Turn it on in your system settings instead: "
+            "Mac: System Settings > Network > Firewall. "
+            "Windows: Windows Security > Firewall & network protection.")
+
+
+def tool_laptop_fix(action):
+    """Run one of a small, fixed set of safe maintenance actions."""
+    actions = {
+        "list_startup": _fix_list_startup,
+        "clear_temp": _fix_clear_temp,
+        "empty_trash": _fix_empty_trash,
+        "flush_dns": _fix_flush_dns,
+        "enable_firewall": _fix_enable_firewall,
+    }
+    if action not in actions:
+        return (f"Error: '{action}' is not an allowed action. The only permitted "
+                f"actions are: {', '.join(actions)}.")
+    try:
+        return actions[action]()
+    except Exception as e:
+        return f"Error: the '{action}' action failed ({e}). Nothing else was changed."
+
+
+# --- TOOL J: security posture audit (READ-ONLY) ------------------------------
+# An honest word about what this is:
+# No program can make a laptop "unhackable". What actually keeps you safe is a
+# handful of boring settings being switched on. This tool CHECKS those settings
+# and tells you which ones are weak. It reads only -- it changes nothing.
+# (Switching the firewall on is available separately, under laptop_fix.)
+
+def _run(command, timeout=15):
+    """Run one fixed command and hand back its output. Never fails loudly."""
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
+        return (done.stdout or b"").decode(errors="replace").strip(), done.returncode
+    except (OSError, subprocess.SubprocessError):
+        return "", -1
+
+
+def _audit_firewall():
+    system = platform.system()
+    if system == "Darwin":
+        out, code = _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"])
+        if code != 0:
+            return "WARN", "Firewall: couldn't be read on this Mac."
+        if "enabled" in out.lower():
+            return "OK", "Firewall: ON"
+        return "RISK", "Firewall: OFF -- anything listening on your machine is reachable from the local network."
+    if system == "Linux":
+        out, code = _run(["ufw", "status"])
+        if code != 0:
+            return "WARN", "Firewall: couldn't be read (ufw not installed, or needs admin)."
+        if "inactive" in out.lower():
+            return "RISK", "Firewall: OFF (ufw inactive)."
+        return "OK", "Firewall: ON (ufw active)"
+    if system == "Windows":
+        out, code = _run(["netsh", "advfirewall", "show", "allprofiles", "state"])
+        if code != 0:
+            return "WARN", "Firewall: couldn't be read."
+        if "OFF" in out.upper():
+            return "RISK", "Firewall: OFF for at least one network profile."
+        return "OK", "Firewall: ON for all profiles"
+    return "WARN", f"Firewall: unknown how to check on {system}."
+
+
+def _audit_encryption():
+    system = platform.system()
+    if system == "Darwin":
+        out, code = _run(["fdesetup", "status"])
+        if code != 0:
+            return "WARN", "Disk encryption: couldn't be read."
+        if "On" in out:
+            return "OK", "Disk encryption: ON (FileVault)"
+        return "RISK", "Disk encryption: OFF -- anyone who steals the laptop can read every file."
+    if system == "Windows":
+        out, code = _run(["manage-bde", "-status", "C:"])
+        if code != 0:
+            return "WARN", "Disk encryption: couldn't be read (BitLocker check needs admin)."
+        if "Protection On" in out:
+            return "OK", "Disk encryption: ON (BitLocker)"
+        return "RISK", "Disk encryption: OFF -- anyone who steals the laptop can read every file."
+    if system == "Linux":
+        out, _ = _run(["lsblk", "-o", "TYPE"])
+        if "crypt" in out:
+            return "OK", "Disk encryption: ON (an encrypted volume is present)"
+        return "WARN", "Disk encryption: no encrypted volume detected."
+    return "WARN", "Disk encryption: unknown how to check here."
+
+
+def _audit_open_ports():
+    """The important one: what on this laptop is reachable from outside it."""
+    if psutil is None:
+        return "WARN", "Open ports: unavailable (the 'psutil' library isn't installed)."
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except (psutil.AccessDenied, PermissionError):
+        return "WARN", "Open ports: needs administrator rights to read on this machine."
+    except Exception as e:
+        return "WARN", f"Open ports: couldn't be read ({e})."
+
+    exposed = []
+    for c in connections:
+        if c.status != "LISTEN" or not c.laddr:
+            continue
+        ip = c.laddr.ip
+        # Bound to localhost only = not reachable from the network = fine.
+        if ip in ("127.0.0.1", "::1"):
+            continue
+        name = "unknown program"
+        try:
+            if c.pid:
+                name = psutil.Process(c.pid).name()
+        except Exception:
+            pass
+        exposed.append(f"    port {c.laddr.port} -- {name}")
+
+    if not exposed:
+        return "OK", "Open ports: nothing is listening to the outside network."
+    unique = sorted(set(exposed))
+    return "RISK", ("Open ports: these are reachable from your network --\n" +
+                    "\n".join(unique) +
+                    "\n    Anything here you don't recognise is worth closing.")
+
+
+def _audit_remote_login():
+    system = platform.system()
+    if system == "Darwin":
+        out, code = _run(["systemsetup", "-getremotelogin"])
+        if code != 0:
+            return "WARN", "Remote login: needs admin rights to check."
+        if "On" in out:
+            return "RISK", "Remote login (SSH): ON -- others can log in over the network. Turn it off unless you use it."
+        return "OK", "Remote login (SSH): OFF"
+    if system == "Linux":
+        out, _ = _run(["systemctl", "is-active", "ssh"])
+        out2, _ = _run(["systemctl", "is-active", "sshd"])
+        if "active" in (out, out2):
+            return "WARN", "Remote login (SSH): running -- fine if deliberate, a risk if not."
+        return "OK", "Remote login (SSH): not running"
+    if system == "Windows":
+        out, _ = _run(["powershell", "-NoProfile", "-Command",
+                       "(Get-Service sshd -ErrorAction SilentlyContinue).Status"])
+        if "Running" in out:
+            return "WARN", "Remote login (SSH): running -- fine if deliberate, a risk if not."
+        return "OK", "Remote login (SSH): not running"
+    return "WARN", "Remote login: unknown how to check here."
+
+
+def _audit_updates():
+    system = platform.system()
+    if system == "Darwin":
+        out, code = _run(["softwareupdate", "-l"], timeout=60)
+        if code != 0 and not out:
+            return "WARN", "Updates: couldn't be checked."
+        if "No new software available" in out:
+            return "OK", "Updates: system is up to date"
+        return "RISK", "Updates: updates are waiting to be installed -- unpatched software is the most common way in."
+    if system == "Linux":
+        out, code = _run(["apt", "list", "--upgradable"], timeout=60)
+        if code != 0:
+            return "WARN", "Updates: couldn't be checked automatically."
+        pending = [l for l in out.splitlines() if "/" in l and "Listing" not in l]
+        if pending:
+            return "RISK", f"Updates: {len(pending)} package(s) need updating."
+        return "OK", "Updates: system is up to date"
+    if system == "Windows":
+        return "WARN", "Updates: check Windows Update manually -- it can't be read reliably without admin."
+    return "WARN", "Updates: unknown how to check here."
+
+
+def tool_security_audit(check="all"):
+    """Check the settings that actually protect the laptop. Reads only."""
+    checks = {
+        "firewall": _audit_firewall,
+        "encryption": _audit_encryption,
+        "open_ports": _audit_open_ports,
+        "remote_login": _audit_remote_login,
+        "updates": _audit_updates,
+    }
+
+    chosen = list(checks) if check == "all" else ([check] if check in checks else None)
+    if chosen is None:
+        return (f"Error: unknown check '{check}'. Choose from: all, "
+                f"{', '.join(checks)}.")
+
+    lines, risks = [], 0
+    for name in chosen:
+        try:
+            verdict, detail = checks[name]()
+        except Exception as e:
+            verdict, detail = "WARN", f"{name}: couldn't be checked ({e})"
+        if verdict == "RISK":
+            risks += 1
+        lines.append(f"[{verdict}] {detail}")
+
+    header = "SECURITY CHECK"
+    if check == "all":
+        header += (f" -- {risks} issue(s) needing attention" if risks
+                   else " -- nothing alarming found")
+    return header + "\n" + "\n".join(lines)
+
+
 # ------------------------------------------------------------------------------
 # SECTION 7 -- DESCRIBING THE TOOLS TO THE ASSISTANT
 # ------------------------------------------------------------------------------
@@ -699,6 +1295,103 @@ TOOLS = [
             "required": ["action"],
         },
     },
+    {
+        "name": "web_search",
+        "description": (
+            "Search the web via DuckDuckGo and get back the top results with "
+            "titles, summaries and links. Use this for anything you can't know "
+            "from memory: current news, prices, opening times, product details, "
+            "recent events, or checking a fact. Also use it when the user asks "
+            "about anything after your training cut-off. Always tell the user "
+            "where the information came from."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What to search for. Write it as a good search query, not a full sentence.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "How many results to fetch, 1 to 10. Defaults to 5.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "laptop_health",
+        "description": (
+            "Check the condition of the user's laptop. This only reads -- it "
+            "changes nothing. 'summary' gives the overall picture and is the "
+            "right default. Use the specific checks when the user asks about one "
+            "thing: 'disk' for storage, 'memory' for RAM and CPU load, 'battery', "
+            "'system' for OS and uptime, 'network' for whether the internet is "
+            "reachable, and 'large_files' to find what's eating disk space "
+            "(that one takes a few seconds to scan)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "check": {
+                    "type": "string",
+                    "enum": ["summary", "disk", "memory", "battery", "system", "network", "large_files"],
+                    "description": "Which check to run. Defaults to 'summary'.",
+                }
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "security_audit",
+        "description": (
+            "Check the settings that actually protect the laptop from intruders: "
+            "firewall, disk encryption, which ports are open to the network, "
+            "whether remote login is on, and whether security updates are "
+            "pending. Reads only -- changes nothing. Use 'all' for a full report. "
+            "Each result is graded OK, WARN or RISK. When something comes back "
+            "RISK, explain in plain English what the actual danger is and what "
+            "the user should do about it -- don't just repeat the label."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "check": {
+                    "type": "string",
+                    "enum": ["all", "firewall", "encryption", "open_ports", "remote_login", "updates"],
+                    "description": "Which security check to run. Defaults to 'all'.",
+                }
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "laptop_fix",
+        "description": (
+            "Perform one maintenance action from a small fixed list. "
+            "'list_startup' shows what launches at login (read-only). "
+            "'clear_temp' deletes temporary files older than a week. "
+            "'empty_trash' empties the trash or recycle bin. "
+            "'flush_dns' clears the DNS cache, the usual fix when a site won't "
+            "load. 'enable_firewall' switches the firewall on. "
+            "Everything that changes anything stops and asks the user to confirm "
+            "first, so you may suggest one freely -- but never claim an action "
+            "was done until the tool result says so, because the user may have "
+            "cancelled it."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list_startup", "clear_temp", "empty_trash", "flush_dns", "enable_firewall"],
+                    "description": "Which of the permitted actions to run.",
+                }
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -727,6 +1420,10 @@ TOOL_FUNCTIONS = {
     "manage_notes": tool_manage_notes,
     "calculate": tool_calculate,
     "manage_memory": tool_manage_memory,
+    "web_search": tool_web_search,
+    "laptop_health": tool_laptop_health,
+    "security_audit": tool_security_audit,
+    "laptop_fix": tool_laptop_fix,
 }
 
 
@@ -782,6 +1479,24 @@ TOOLS
 - Save durable facts about {name} to memory as they come up, without being
   asked and without announcing it.
 - You may call several tools in a row to finish one request.
+
+ACTING AS IT MANAGER
+- You look after {name}'s laptop. Check before advising: run laptop_health or
+  security_audit rather than guessing at causes.
+- Translate findings into plain English and a clear recommendation. "[RISK]
+  Firewall: OFF" should become what that actually exposes and what to do.
+- Lead with what matters. A full-disk warning outranks a tidy observation.
+- Never overstate security. There is no such thing as an unhackable laptop;
+  say what a given setting does and doesn't protect against.
+- Anything that changes the machine asks {name} to confirm first, so suggest
+  freely -- but a suggestion is not a result. Only report an action as done
+  when the tool result says it was; if it says cancelled, say it was cancelled.
+
+WEB SEARCH
+- Search when the answer depends on current facts, or on anything after your
+  training cut-off. Cite where the answer came from.
+- If search is unavailable or fails, say so and answer from your own knowledge,
+  flagging that it may be out of date. Never invent a source or a link.
 
 ACCURACY
 - Report what the tools actually returned. If a tool returns an error, say
