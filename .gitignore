@@ -1,0 +1,10 @@
+# Personal data created by assistant.py -- kept local, never committed
+memory.json
+todos.json
+reminders.json
+notes.json
+history.log
+
+# Python
+__pycache__/
+*.pyc
