@@ -11,6 +11,9 @@
 #  running a few safe tidy-up jobs. It decides on its own when to use those
 #  tools; you just talk to it normally.
 #
+#  It can also speak: it reads its replies aloud out of the box, and with one
+#  extra install you can talk to it with your microphone instead of typing.
+#
 #  A HONEST NOTE ON THE SECURITY SIDE
 #  ----------------------------------
 #  No program can make a laptop "unhackable", and this one does not claim to.
@@ -41,6 +44,22 @@
 #           Only "openai" is essential. "ddgs" adds web search and "psutil"
 #           adds the battery/memory/open-ports checks -- without them the
 #           program still runs and simply says those parts are unavailable.
+#
+#           TALKING TO IT (optional).
+#           Having it read replies ALOUD needs nothing at all -- it uses the
+#           voice already built into Windows, and is on by default.
+#
+#           To TALK to it with your microphone, also run:
+#               pip install vosk sounddevice
+#           Then type  /voice  while chatting. The first time, it offers to
+#           download a 40 MB speech model. Everything you say is then
+#           transcribed on your own laptop -- your voice is never uploaded.
+#
+#           While chatting you can type:
+#               /voice   switch the microphone on or off
+#               /mute    stop it reading replies aloud
+#               /speak   start reading replies aloud again
+#               /help    show these commands
 #
 #           Yes -- "openai", even though we are using DeepSeek. That is not a
 #           mistake. DeepSeek deliberately made their service speak the same
@@ -136,6 +155,24 @@ MAX_TOKENS = 16000
 # Dubai does not observe daylight saving, so its clock is always UTC+4.
 DUBAI_UTC_OFFSET_HOURS = 4
 
+# ---- VOICE MODE ----
+# VOICE_OUTPUT: the assistant reads its replies aloud. Works out of the box on
+#   Windows using the voice already built into your system -- nothing to install.
+# VOICE_INPUT: you speak instead of typing. This needs the extra setup in STEP 2
+#   at the top of this file. Leave it False to start; you can switch voice on and
+#   off at any time while chatting by typing  /voice  and  /mute .
+VOICE_OUTPUT = True
+VOICE_INPUT = False
+
+# The offline speech model used when VOICE_INPUT is on. It runs entirely on your
+# laptop -- your voice never leaves the machine. About 40 MB; the assistant
+# offers to download it for you the first time you use voice input.
+VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
+VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+
+# How long to keep listening for you to start speaking before giving up (seconds).
+VOICE_LISTEN_TIMEOUT = 25
+
 # Safety valve: how many times the assistant may use a tool before answering.
 # Stops it from ever getting stuck in a loop. Ten is generous.
 MAX_TOOL_ROUNDS = 10
@@ -153,6 +190,8 @@ import math           # square roots and similar
 import operator       # the actual + - * / operations for the calculator
 import os             # used to look for the API key in the environment
 import platform       # tells us if you're on Mac, Windows or Linux
+import queue          # holds sound from the microphone while it's transcribed
+import re             # tidies text up before it's read aloud
 import shutil         # measures free disk space, deletes folders
 import subprocess     # runs the small fixed set of system commands
 import sys            # used to exit cleanly
@@ -189,6 +228,17 @@ try:
     import psutil                  # reads battery, memory and CPU details
 except ImportError:
     psutil = None
+
+try:                               # offline speech recognition (voice input)
+    import vosk
+    vosk.SetLogLevel(-1)           # keeps its technical chatter off your screen
+except ImportError:
+    vosk = None
+
+try:
+    import sounddevice             # reads sound from your microphone
+except ImportError:
+    sounddevice = None
 
 
 # Work out which service we're pointing at, based on the PROVIDER setting above.
@@ -1445,6 +1495,239 @@ def run_tool(name, tool_input):
 
 
 # ------------------------------------------------------------------------------
+# SECTION 7B -- VOICE: SPEAKING AND LISTENING
+# ------------------------------------------------------------------------------
+# Two separate abilities, and either can be used without the other:
+#   SPEAKING  - reads replies aloud using the voice already built into Windows.
+#               Nothing to install.
+#   LISTENING - you talk instead of typing. Runs entirely on your laptop using
+#               a small offline model, so your voice is never sent anywhere.
+
+
+# --- Speaking ----------------------------------------------------------------
+
+def _speakable(text):
+    """
+    Tidy a reply for reading aloud. Screen punctuation like bullets and dashes
+    sounds odd spoken, and a very long answer is tiring to sit through, so we
+    trim it and let the written version on screen carry the detail.
+    """
+    text = re.sub(r"[*_`#>|]", " ", text)          # markdown-ish symbols
+    text = re.sub(r"^\s*[-•]\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"https?://\S+", "a link on screen", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    limit = 700
+    if len(text) > limit:
+        cut = text[:limit]
+        # Stop at the last full sentence rather than mid-word.
+        stop = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "))
+        text = (cut[:stop + 1] if stop > 200 else cut) + " The rest is on screen."
+    return text
+
+
+def speak(text):
+    """
+    Read text aloud using the operating system's own voice.
+    Silent failure by design: if speech doesn't work, you still have the reply
+    on screen, and an error about it would be more annoying than the problem.
+    """
+    if not VOICE_OUTPUT:
+        return
+    spoken = _speakable(text)
+    if not spoken:
+        return
+
+    system = platform.system()
+    try:
+        if system == "Windows":
+            # The text is written to a temporary file and PowerShell is told to
+            # read THAT, rather than pasting the words into the command itself.
+            # This matters: a reply containing quotes or symbols could otherwise
+            # confuse -- or be misread as part of -- the command.
+            import tempfile
+            handle = tempfile.NamedTemporaryFile("w", suffix=".txt",
+                                                 delete=False, encoding="utf-8")
+            handle.write(spoken)
+            handle.close()
+            safe_path = handle.name.replace("'", "''")
+            script = ("Add-Type -AssemblyName System.Speech; "
+                      "$speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                      f"$speaker.Speak([IO.File]::ReadAllText('{safe_path}'))")
+            try:
+                subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                               capture_output=True, timeout=180, check=False)
+            finally:
+                try:
+                    os.remove(handle.name)
+                except OSError:
+                    pass
+
+        elif system == "Darwin":
+            subprocess.run(["say", spoken], capture_output=True, timeout=180, check=False)
+
+        elif system == "Linux":
+            done = subprocess.run(["spd-say", "-w", spoken],
+                                  capture_output=True, timeout=180, check=False)
+            if done.returncode != 0:
+                subprocess.run(["espeak", spoken], capture_output=True,
+                               timeout=180, check=False)
+
+    except KeyboardInterrupt:
+        pass          # Ctrl-C simply skips the rest of the sentence
+    except (OSError, subprocess.SubprocessError):
+        pass          # no voice available; the reply is still on screen
+
+
+def speech_available():
+    """Is there any way to read text aloud on this machine?"""
+    system = platform.system()
+    if system == "Windows":
+        return shutil.which("powershell") is not None
+    if system == "Darwin":
+        return shutil.which("say") is not None
+    return shutil.which("spd-say") is not None or shutil.which("espeak") is not None
+
+
+# --- Listening ---------------------------------------------------------------
+
+_VOICE_MODEL = None       # loaded once, then kept in memory
+
+
+def _model_folder():
+    return HERE / VOSK_MODEL_NAME
+
+
+def ensure_voice_model():
+    """
+    Make sure the offline speech model is on disk, offering to fetch it the
+    first time. Returns True if the model is ready to use.
+    """
+    folder = _model_folder()
+    if folder.exists():
+        return True
+
+    print()
+    print("  Voice input needs a small speech model on your laptop.")
+    print(f"  It's about 40 MB, downloaded once from {VOSK_MODEL_URL}")
+    print("  After that, everything you say is transcribed on this machine and")
+    print("  never sent anywhere.")
+    try:
+        answer = input("  Download it now? (yes / no): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if answer != "yes":
+        print("  No problem -- staying with typed input.")
+        return False
+
+    import urllib.request
+    import zipfile
+    import tempfile
+
+    archive = Path(tempfile.gettempdir()) / f"{VOSK_MODEL_NAME}.zip"
+    try:
+        print("  Downloading... (this takes a minute on a normal connection)")
+
+        def progress(block_count, block_size, total_size):
+            if total_size > 0:
+                done = min(100, block_count * block_size * 100 // total_size)
+                print(f"\r  {done}%", end="", flush=True)
+
+        urllib.request.urlretrieve(VOSK_MODEL_URL, archive, reporthook=progress)
+        print("\r  Download complete. Unpacking...")
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(HERE)
+    except Exception as e:
+        print(f"\n  The download didn't work: {e}")
+        print(f"  You can do it by hand: download {VOSK_MODEL_URL},")
+        print(f"  unzip it, and put the '{VOSK_MODEL_NAME}' folder next to assistant.py.")
+        return False
+    finally:
+        try:
+            archive.unlink()
+        except OSError:
+            pass
+
+    if folder.exists():
+        print("  Ready. Speech is now handled entirely on your laptop.")
+        return True
+    print("  The download finished but the model folder isn't where I expected.")
+    return False
+
+
+def voice_input_ready():
+    """
+    Check everything voice input needs, and explain plainly what's missing.
+    Returns (ready, message).
+    """
+    if vosk is None or sounddevice is None:
+        absent = [n for n, m in (("vosk", vosk), ("sounddevice", sounddevice)) if m is None]
+        word = "library" if len(absent) == 1 else "libraries"
+        return False, (f"Voice input needs the {' and '.join(absent)} {word}. "
+                       "Install with:  pip install vosk sounddevice")
+    if not ensure_voice_model():
+        return False, "Voice input needs the speech model, which isn't installed."
+    return True, ""
+
+
+def _load_voice_model():
+    global _VOICE_MODEL
+    if _VOICE_MODEL is None:
+        _VOICE_MODEL = vosk.Model(str(_model_folder()))
+    return _VOICE_MODEL
+
+
+def listen():
+    """
+    Listen at the microphone and return what was said, as text.
+    Returns None if nothing was heard, or if anything went wrong -- the caller
+    then falls back to the keyboard, so a microphone problem is never fatal.
+    """
+    if vosk is None or sounddevice is None:
+        print("  (Voice input isn't set up on this machine -- type instead.)")
+        return None
+
+    try:
+        model = _load_voice_model()
+        recogniser = vosk.KaldiRecognizer(model, 16000)
+    except Exception as e:
+        print(f"  (Couldn't start the speech recogniser: {e})")
+        return None
+
+    audio = queue.Queue()
+
+    def collect(indata, frames, time_info, status):
+        audio.put(bytes(indata))
+
+    started = now_dubai()
+    try:
+        with sounddevice.RawInputStream(samplerate=16000, blocksize=8000,
+                                        dtype="int16", channels=1, callback=collect):
+            print("  [ listening -- speak now, or press Ctrl-C to type instead ]")
+            while True:
+                if (now_dubai() - started).total_seconds() > VOICE_LISTEN_TIMEOUT:
+                    print("  [ heard nothing -- switching to the keyboard ]")
+                    return None
+                try:
+                    chunk = audio.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if recogniser.AcceptWaveform(chunk):
+                    said = json.loads(recogniser.Result()).get("text", "").strip()
+                    if said:
+                        return said
+                    # Silence between words -- keep waiting rather than give up.
+                    started = now_dubai()
+    except KeyboardInterrupt:
+        print("\n  [ cancelled -- type instead ]")
+        return None
+    except Exception as e:
+        print(f"  (The microphone couldn't be used: {e})")
+        print("  Falling back to the keyboard.")
+        return None
+
+
+# ------------------------------------------------------------------------------
 # SECTION 8 -- THE ASSISTANT'S PERSONALITY AND BRIEFING
 # ------------------------------------------------------------------------------
 
@@ -1589,7 +1872,8 @@ def startup_briefing(memory):
             print(f"    ... and {len(open_todos) - 5} more")
 
     print()
-    print("  Type 'exit' to finish. Everything is saved as we go.")
+    print("  Type 'exit' to finish, or /help for the voice commands.")
+    print("  Everything is saved as we go.")
     print("-" * 68)
     print()
 
@@ -1724,23 +2008,83 @@ def main():
 
     log(f"=== SESSION START ({name}) ===")
 
+    # Voice settings can be switched on and off mid-conversation, so they live
+    # in ordinary variables rather than the fixed settings at the top.
+    listening = VOICE_INPUT
+    speaking = VOICE_OUTPUT
+
+    if listening:
+        ready, why = voice_input_ready()
+        if not ready:
+            print(f"  {why}")
+            print("  Starting with typed input instead.")
+            listening = False
+
     while True:
-        # --- Read what the user typed ---
-        try:
-            user_input = input(f"{name}> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            user_input = "exit"
+        # --- Read what the user said or typed ---
+        user_input = None
+
+        if listening:
+            heard = listen()
+            if heard:
+                user_input = heard
+                print(f"  {name} (spoken)> {heard}")
+            # Nothing heard, or the microphone failed: fall through to typing.
+
+        if user_input is None:
+            try:
+                user_input = input(f"{name}> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                user_input = "exit"
 
         if not user_input:
             continue
 
-        if user_input.lower() in ("exit", "quit", "bye", "goodbye"):
+        command = user_input.lower().strip()
+
+        if command in ("exit", "quit", "bye", "goodbye"):
             print()
-            print(f"  Goodbye, {name}. Everything's saved.")
+            farewell = f"Goodbye, {name}. Everything's saved."
+            print(f"  {farewell}")
             print()
+            if speaking:
+                speak(f"Goodbye {name}.")
             log(f"=== SESSION END ({name}) ===")
             break
+
+        # --- Voice controls: typed commands, handled here rather than by the AI ---
+        if command in ("/voice", "/listen"):
+            if listening:
+                listening = False
+                print("  Microphone off -- back to typing.")
+            else:
+                ready, why = voice_input_ready()
+                if ready:
+                    listening = True
+                    print("  Microphone on. Speak after the prompt; Ctrl-C to type instead.")
+                else:
+                    print(f"  {why}")
+            continue
+
+        if command in ("/mute", "/quiet"):
+            speaking = False
+            print("  Spoken replies off.")
+            continue
+
+        if command in ("/speak", "/unmute"):
+            if speech_available():
+                speaking = True
+                print("  Spoken replies on.")
+                speak("Spoken replies are back on.")
+            else:
+                print("  This machine has no speech voice available, so replies stay on screen.")
+            continue
+
+        if command in ("/help", "/commands"):
+            print("  /voice  talk instead of typing      /mute   stop reading replies aloud")
+            print("  /speak  read replies aloud again    exit    finish the session")
+            continue
 
         log(f"USER: {user_input}")
         messages.append({"role": "user", "content": user_input})
@@ -1752,6 +2096,10 @@ def main():
         print(f"  {reply}")
         print()
         log(f"ASSISTANT: {reply}")
+
+        # --- Read the answer aloud, if that's switched on ---
+        if speaking:
+            speak(reply)
 
         # If a new fact was just saved, reload memory so the next reply knows it.
         refreshed = load_json(MEMORY_FILE, {})
