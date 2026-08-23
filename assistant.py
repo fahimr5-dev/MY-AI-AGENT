@@ -1,5 +1,5 @@
 # ==============================================================================
-#  PERSONAL AI ASSISTANT  --  a command-line assistant powered by Claude
+#  PERSONAL AI ASSISTANT  --  a command-line assistant powered by DeepSeek
 # ==============================================================================
 #
 #  WHAT THIS IS
@@ -25,13 +25,20 @@
 #
 #  STEP 2.  Install the one library this program needs.
 #           In the same terminal, type:
-#               pip3 install anthropic       (Mac / Linux)
-#               pip install anthropic        (Windows)
+#               pip3 install openai       (Mac / Linux)
+#               pip install openai        (Windows)
 #
-#  STEP 3.  Get an API key.
-#           Sign up at  https://console.anthropic.com  -> "API Keys" ->
-#           "Create Key". Copy the key. It starts with  sk-ant-
-#           (You need a small amount of credit on the account for it to work.)
+#           Yes -- "openai", even though we are using DeepSeek. That is not a
+#           mistake. DeepSeek deliberately made their service speak the same
+#           language as OpenAI's, and DeepSeek's own documentation tells you to
+#           install this library. There is no separate "deepseek" library to
+#           install. Your messages go to DeepSeek's servers, not OpenAI's --
+#           that is set by the DEEPSEEK_BASE_URL line further down.
+#
+#  STEP 3.  Get your API key.
+#           Sign in at  https://platform.deepseek.com  -> "API keys" ->
+#           "Create new API key". Copy it. It starts with  sk-
+#           (Your account needs a little credit on it for the key to work.)
 #
 #  STEP 4.  Paste your API key into this file.
 #           Scroll down about 30 lines to the line that reads:
@@ -40,12 +47,12 @@
 #
 #           and put your key between the quotes, like this:
 #
-#               API_KEY = "sk-ant-your-real-key-goes-here"
+#               API_KEY = "sk-your-real-deepseek-key-goes-here"
 #
 #           Then save the file.
 #
 #           (Optional, more secure: leave API_KEY = "" and instead set an
-#           environment variable named ANTHROPIC_API_KEY. The program checks
+#           environment variable named DEEPSEEK_API_KEY. The program checks
 #           there too. If you don't know what that means, just use the line
 #           above -- it works fine.)
 #
@@ -78,8 +85,35 @@
 # Paste your API key between the quotes on the next line (see STEP 4 above).
 API_KEY = ""
 
-# Which Claude model to use. Leave this alone unless you know you want a change.
-MODEL = "claude-sonnet-4-6"
+# WHICH SERVICE IS YOUR KEY FOR?
+# Put "deepseek" if you got your key from platform.deepseek.com.
+# Put "openrouter" if you got your key from openrouter.ai.
+# Both work identically -- OpenRouter is just a middleman that resells the same
+# DeepSeek models (handy if you already have an OpenRouter account).
+PROVIDER = "deepseek"
+
+# The settings for each service. You shouldn't need to touch these; changing
+# PROVIDER above picks the right set automatically.
+PROVIDERS = {
+    "deepseek": {
+        "base_url": "https://api.deepseek.com",
+        # "deepseek-v4-pro" is the capable model, and the one DeepSeek documents
+        # as supporting tools -- this assistant is built on tools, so it's the
+        # sensible default. Swap in "deepseek-v4-flash" to run roughly three
+        # times cheaper and faster, at the cost of the odd missed tool call.
+        "model": "deepseek-v4-pro",
+        "key_name": "DEEPSEEK_API_KEY",
+        "get_key_at": "https://platform.deepseek.com  ->  API keys",
+    },
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        # OpenRouter spells the same models differently -- cheaper alternative
+        # here is "deepseek/deepseek-v4-flash-0731".
+        "model": "deepseek/deepseek-v4-pro-0813",
+        "key_name": "OPENROUTER_API_KEY",
+        "get_key_at": "https://openrouter.ai/keys",
+    },
+}
 
 # The most words-worth-of-text the assistant may produce in one reply. This is
 # a safety ceiling, not a target -- normal replies are far shorter.
@@ -96,7 +130,7 @@ MAX_TOOL_ROUNDS = 10
 # ------------------------------------------------------------------------------
 # SECTION 2 -- IMPORTS (the built-in Python toolboxes this program borrows)
 # ------------------------------------------------------------------------------
-# Everything here except "anthropic" ships with Python itself -- nothing extra
+# Everything here except "openai" ships with Python itself -- nothing extra
 # to install.
 
 import ast            # used to read maths expressions safely
@@ -109,17 +143,33 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # The one non-built-in library. If this line fails, STEP 2 above wasn't done.
+# (It's called "openai" but it talks to DeepSeek -- see STEP 2 for why.)
 try:
-    import anthropic
+    import openai
 except ImportError:
     print()
-    print("  I can't start: the 'anthropic' library isn't installed yet.")
+    print("  I can't start: the 'openai' library isn't installed yet.")
     print()
     print("  Fix it by typing this in your terminal, then run me again:")
-    print("      pip3 install anthropic       (Mac / Linux)")
-    print("      pip install anthropic        (Windows)")
+    print("      pip3 install openai       (Mac / Linux)")
+    print("      pip install openai        (Windows)")
+    print()
+    print("  (Yes, 'openai' -- DeepSeek uses the same format, so this is the")
+    print("   library their own documentation tells you to install.)")
     print()
     sys.exit(1)
+
+
+# Work out which service we're pointing at, based on the PROVIDER setting above.
+if PROVIDER not in PROVIDERS:
+    print()
+    print(f"  The PROVIDER setting says '{PROVIDER}', which I don't recognise.")
+    print(f"  Open assistant.py and set it to one of: {', '.join(PROVIDERS)}")
+    print()
+    sys.exit(1)
+
+SERVICE = PROVIDERS[PROVIDER]
+MODEL = SERVICE["model"]
 
 
 # ------------------------------------------------------------------------------
@@ -652,6 +702,23 @@ TOOLS = [
 ]
 
 
+# DeepSeek expects each tool wrapped in a small envelope: the whole description
+# nested under "function", with the input list called "parameters" rather than
+# "input_schema". Rather than clutter the readable list above with that nesting,
+# we do the wrapping here, once, automatically.
+WIRE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": t["name"],
+            "description": t["description"],
+            "parameters": t["input_schema"],
+        },
+    }
+    for t in TOOLS
+]
+
+
 # This maps each tool name to the Python function that actually does the work.
 TOOL_FUNCTIONS = {
     "get_current_datetime": tool_get_current_datetime,
@@ -733,10 +800,10 @@ ACCURACY
 
 def get_client():
     """
-    Create the connection to Claude. Looks for your key in the API_KEY setting
+    Create the connection to DeepSeek. Looks for your key in the API_KEY setting
     at the top of this file first, then in the environment.
     """
-    key = API_KEY.strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    key = API_KEY.strip() or os.environ.get(SERVICE["key_name"], "").strip()
     if not key:
         print()
         print("  I don't have an API key, so I can't think yet.")
@@ -744,12 +811,15 @@ def get_client():
         print("  Open this file in a text editor, find the line near the top that reads:")
         print('      API_KEY = ""')
         print("  and paste your key between the quotes, so it looks like:")
-        print('      API_KEY = "sk-ant-..."')
+        print('      API_KEY = "sk-..."')
         print()
-        print("  You can create a key at https://console.anthropic.com under 'API Keys'.")
+        print(f"  You can create a {PROVIDER} key at:")
+        print(f"      {SERVICE['get_key_at']}")
         print()
         sys.exit(1)
-    return anthropic.Anthropic(api_key=key)
+
+    # base_url is what points this at DeepSeek (or OpenRouter) instead of OpenAI.
+    return openai.OpenAI(api_key=key, base_url=SERVICE["base_url"])
 
 
 def first_run_setup(memory):
@@ -812,7 +882,7 @@ def startup_briefing(memory):
 # ------------------------------------------------------------------------------
 # SECTION 10 -- THE AGENTIC LOOP (think -> act -> observe -> respond)
 # ------------------------------------------------------------------------------
-# This is the heart of the program. We send the conversation to Claude. It
+# This is the heart of the program. We send the conversation to DeepSeek. It
 # either answers, or it asks to use a tool. If it asks for a tool, we run the
 # tool, hand back the result, and ask again -- round and round until it has
 # what it needs and gives a final answer.
@@ -824,72 +894,95 @@ def talk_to_assistant(client, messages, system_prompt):
     `messages` is updated in place so the whole session is remembered.
     """
     for round_number in range(MAX_TOOL_ROUNDS):
-        # --- THINK: ask Claude what to do next ---
+        # --- THINK: ask DeepSeek what to do next ---
+        # The standing instructions go in front as a "system" message, followed
+        # by everything said so far this session.
         try:
-            response = client.messages.create(
+            response = client.chat.completions.create(
                 model=MODEL,
                 max_tokens=MAX_TOKENS,
-                system=system_prompt,
-                tools=TOOLS,
-                messages=messages,
+                messages=[{"role": "system", "content": system_prompt}] + messages,
+                tools=WIRE_TOOLS,
             )
 
         # --- Every one of these is a friendly message, never a raw crash ---
-        except anthropic.AuthenticationError:
-            return ("I can't sign in to the Claude service -- the API key looks wrong "
-                    "or has been revoked. Check the API_KEY line at the top of "
-                    "assistant.py, or create a fresh key at console.anthropic.com.")
-        except anthropic.PermissionDeniedError:
-            return ("The Claude service accepted my key but refused the request. "
-                    "The account may be out of credit -- check billing at "
-                    "console.anthropic.com.")
-        except anthropic.NotFoundError:
-            return (f"The model '{MODEL}' wasn't recognised. Check the MODEL line at "
-                    "the top of assistant.py.")
-        except anthropic.RateLimitError:
+        except openai.AuthenticationError:
+            return (f"I can't sign in to {PROVIDER} -- the API key looks wrong or "
+                    "has been revoked. Check the API_KEY line at the top of "
+                    f"assistant.py, or create a fresh key at {SERVICE['get_key_at']}.")
+        except openai.PermissionDeniedError:
+            return (f"{PROVIDER} accepted my key but refused the request. The "
+                    "account may be out of credit -- check your balance.")
+        except openai.NotFoundError:
+            return (f"The model '{MODEL}' wasn't recognised by {PROVIDER}. Check the "
+                    "PROVIDER and model settings at the top of assistant.py.")
+        except openai.RateLimitError:
             return ("I'm being rate-limited -- too many requests in a short window. "
                     "Wait about a minute and ask me again.")
-        except anthropic.APIConnectionError:
-            return ("I can't reach the Claude service. That's almost always the "
-                    "internet connection -- check you're online and try again.")
-        except anthropic.APIStatusError as e:
+        except openai.APIConnectionError:
+            return ("I can't reach the service. That's almost always the internet "
+                    "connection -- check you're online and try again.")
+        except openai.APIStatusError as e:
+            if e.status_code == 402:
+                return ("Your account is out of credit, so the request was refused. "
+                        "Top it up and I'll carry on.")
             if e.status_code >= 500:
-                return ("The Claude service is having trouble at their end "
+                return (f"{PROVIDER} is having trouble at their end "
                         f"(error {e.status_code}). Try again in a few minutes.")
-            return f"The Claude service rejected that request: {e.message}"
+            return f"The service rejected that request: {e}"
         except Exception as e:
             return f"Something unexpected went wrong while thinking: {e}"
 
+        # Guard against an empty reply, which some services return under load.
+        if not response.choices:
+            return "The service sent back an empty reply. Please ask me again."
+
+        choice = response.choices[0]
+        message = choice.message
+
         # Warn if the reply was cut off by the length ceiling.
-        if response.stop_reason == "max_tokens":
+        if choice.finish_reason == "length":
             log("WARNING -- reply hit the max_tokens ceiling and was truncated")
 
-        # The reply is a list of blocks: some text, possibly some tool requests.
-        text_parts = [b.text for b in response.content if b.type == "text"]
-        tool_calls = [b for b in response.content if b.type == "tool_use"]
+        # Record what the assistant said, so it stays in the conversation.
+        # This must go in BEFORE any tool results, or the service loses track.
+        messages.append(message)
 
-        # Record what Claude said, so it stays in the conversation.
-        messages.append({"role": "assistant", "content": response.content})
+        tool_calls = message.tool_calls or []
 
         # --- No tools requested? Then this is the final answer. ---
         if not tool_calls:
-            return "\n".join(text_parts).strip() or "(no reply)"
+            return (message.content or "").strip() or "(no reply)"
 
         # --- ACT: run every requested tool ---
-        results = []
+        # Every single tool call must get an answer back, even a failed one,
+        # otherwise the next request is rejected as incomplete.
         for call in tool_calls:
-            print(f"  ... using {call.name}")
-            log(f"TOOL {call.name} <- {json.dumps(call.input, ensure_ascii=False)}")
-            output = run_tool(call.name, call.input)
-            log(f"TOOL {call.name} -> {output}")
-            results.append({
-                "type": "tool_result",
-                "tool_use_id": call.id,       # must match the request it answers
+            name = call.function.name
+            print(f"  ... using {name}")
+
+            # The tool's details arrive as text that should contain JSON.
+            # Occasionally a model garbles it, so we check rather than assume.
+            try:
+                arguments = json.loads(call.function.arguments or "{}")
+            except (json.JSONDecodeError, TypeError):
+                output = ("Error: the details for that tool weren't readable. "
+                          "Please try the tool call again.")
+            else:
+                log(f"TOOL {name} <- {json.dumps(arguments, ensure_ascii=False)}")
+                output = run_tool(name, arguments)
+
+            log(f"TOOL {name} -> {output}")
+
+            # --- OBSERVE: hand the result back, labelled with the exact id
+            # of the request it answers ---
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
                 "content": output,
             })
 
-        # --- OBSERVE: hand the results back and go round again ---
-        messages.append({"role": "user", "content": results})
+        # ...and go round again, so the assistant can use what it just learned.
 
     # Only reached if the loop hit its ceiling -- a safety net, not normal.
     return ("I used a lot of tools without reaching an answer, so I've stopped to "
